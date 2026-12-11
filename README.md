@@ -6,11 +6,10 @@ A small multiplayer snowball fight for friends, each playing from home. Top-down
 
 ## Playing with friends
 
-1. Open the game and click **Invite friends** to copy the link. It ends with your room code, like `#K7QXP`.
-2. Send the link to your friends. Everyone who opens the same link lands in the same yard. No sign-up needed.
-3. Pick a name and hat color, then click **Jump in**.
+1. Send your friends the game's link. Everyone who opens it lands in the same yard (room `YARD`). No sign-up needed.
+2. Pick a name and hat color, then click **Jump in**.
 
-To start a separate game, type a new room code on the start card.
+Anyone who has the plain link can join the `YARD` room, up to 10 players. For a private game, type your own room code on the start card, click **Jump in**, then click **Invite friends** to copy that room's link (it ends with `#` and your code).
 
 ## Controls
 
