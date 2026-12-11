@@ -252,12 +252,18 @@ function fit() {
   cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
 }
 
-/* ---------- live room: players connect straight to each other (WebRTC through PeerJS).
-   Each player claims a numbered slot in the room on the PeerJS server, newcomers dial every slot,
-   and every few seconds each player re-dials lower slots it isn't linked to, so a missed link heals.
+/* ---------- live room, the same way the Curve Clash (cuskas) game connects: PeerJS over WebRTC.
+   The first player in a room claims the room's fixed PeerJS address and becomes its host; everyone
+   else gets a random address and connects to the host, which relays each player's state to the rest.
+   If the host leaves, the others race to claim the address and one of them takes over.
    Everyone shares only their own state, and each player judges hits on themself.
    The plain link (no #code) always means the shared room YARD, so one link puts everyone together. ---------- */
-const DEFAULT_ROOM = 'YARD', SLOTS = 10, PREFIX = 'snowball-showdown-v1-';
+const DEFAULT_ROOM = 'YARD', MAX_CLIENTS = 9, PREFIX = 'snowball-showdown-v2-';
+// STUN finds the direct path between homes; the free TURN relays are a fallback for strict routers.
+const PEER_OPTS = {config: {iceServers: [
+  {urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302']},
+  {urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turn:openrelay.metered.ca:443?transport=tcp'], username: 'openrelayproject', credential: 'openrelayproject'}
+]}};
 const cleanCode = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
 const hashCode = () => { let c = ''; try { c = cleanCode(decodeURIComponent(location.hash.slice(1))); } catch (e) {} return c.length >= 4 ? c : DEFAULT_ROOM; };
 const PID = 'p' + Math.random().toString(36).slice(2, 12);
@@ -268,12 +274,13 @@ setHash();
 const SIG = (() => { const s = new URLSearchParams(location.search).get('signal'); if (!s) return null; const [host, port] = s.split(':'); return {host, port: +port || 9000, path: '/', secure: false, key: 'peerjs', config: {iceServers: []}}; })();
 let mesh = null, retryT = 0, retryMs = 4000;
 
-function makeMesh(roomCode) {
-  const base = PREFIX + roomCode.toLowerCase() + '-', opts = {debug: 0, ...(SIG || {})};
-  const links = new Map(), dialing = new Map(), since = new Map(), tries = new Map(), peerL = [], connL = [], errL = [], mine = {};
-  let peer = null, slot = -1, closed = false, live = false, seq = 0, timer = 0, queued = false, ticks = 0;
-  const slotOf = id => +id.slice(base.length);
-  const send = (c, m) => { try { if (c.open) c.send(m); } catch (e) {} };
+function makeStar(roomCode) {
+  const hostId = PREFIX + roomCode.toLowerCase(), opts = {debug: 0, ...(SIG || PEER_OPTS)};
+  const others = new Map(), clients = new Map(), peerL = [], connL = [], errL = [], mine = {};
+  let peer = null, hostConn = null, role = '', closed = false, live = false, seq = 0, queued = false, retryT2 = 0, failures = 0, hostHeard = 0, hostPid = '';
+  const NET = ['network', 'server-error', 'socket-error', 'socket-closed', 'browser-incompatible', 'ssl-unavailable'];
+  const send = (c, m) => { try { if (c && c.open) c.send(m); } catch (e) {} };
+  const okP = d => typeof d.id === 'string' && d.id.length <= 24 && d.id !== PID && d.p && typeof d.p === 'object' && !Array.isArray(d.p);
   const notify = () => {
     if (queued || closed) return;
     queued = true;
@@ -281,121 +288,149 @@ function makeMesh(roomCode) {
       queued = false;
       if (closed) return;
       const list = [{peer: PID, sameTab: true, kind: 'viewer', presence: mine}];
-      for (const l of links.values()) if (l.pid && l.pid !== PID) list.push({peer: l.pid, sameTab: false, kind: 'viewer', presence: l.p || {}});
+      for (const [pid, o] of others) list.push({peer: pid, sameTab: false, kind: 'viewer', presence: o.p});
       for (const f of peerL) f({peers: list});
     }, 0);
   };
   const setLive = v => { if (live !== v) { live = v; for (const f of connL) f(v); } };
-  const fail = why => { if (closed) return; close(); for (const f of errL) f(why); };
-  function attach(c, dialed) {
-    const rid = c.peer;
-    c.on('open', () => {
-      if (closed) { c.close(); return; }
-      const old = links.get(rid);
-      if (old && old.c !== c && dialed !== slot > slotOf(rid)) { c.close(); return; }
-      links.set(rid, {c, pid: old ? old.pid : '', p: old ? old.p : null, q: old ? old.q : -1, heard: Date.now()});
-      if (old && old.c !== c) try { old.c.close(); } catch (e) {}
-      tries.delete(rid);
-      send(c, {t: 'p', id: PID, q: seq, p: mine});
+  const fail = why => { if (closed) return; api.close(); for (const f of errL) f(why); };
+  const markStale = () => { const t = Date.now(); for (const o of others.values()) if (!o.stale) { o.stale = true; o.since = t; } };
+  function drop() { const p = peer; peer = null; hostConn = null; clients.clear(); role = ''; try { if (p) p.destroy(); } catch (e) {} }
+  function retry(ms) { if (closed) return; clearTimeout(retryT2); retryT2 = setTimeout(start, ms + Math.random() * 700); }
+  function netFail() { drop(); setLive(false); if (++failures >= 3) fail('network'); else retry(1500 * failures); }
+  function start() {   // try to become the room's host; if the address is taken, join whoever has it
+    if (closed) return;
+    drop(); setLive(false);
+    const p = new Peer(hostId, opts);
+    peer = p;
+    let settled = false;
+    p.on('open', () => { if (peer === p && !settled) { settled = true; becomeHost(p); } });
+    p.on('error', e => {
+      if (peer !== p) return;
+      const t = e && e.type;
+      if (!settled && t === 'unavailable-id') { settled = true; peer = null; try { p.destroy(); } catch (x) {} joinHost(); }
+      else if (!settled && NET.includes(t)) { settled = true; netFail(); }
+    });
+    setTimeout(() => { if (peer === p && !settled) { settled = true; netFail(); } }, 12000);
+  }
+  function becomeHost(p) {
+    role = 'host'; failures = 0; markStale(); setLive(true); notify();
+    p.on('connection', c => {
+      c.on('open', () => {
+        if (peer !== p) { c.close(); return; }
+        if (clients.size >= MAX_CLIENTS) { send(c, {t: 'full'}); setTimeout(() => { try { c.close(); } catch (e) {} }, 500); return; }
+        clients.set(c.peer, {c, pid: '', q: -1, heard: Date.now()});
+        send(c, {t: 'p', id: PID, q: seq, p: mine, h: 1});
+        for (const [pid, o] of others) if (!o.stale) send(c, {t: 'p', id: pid, q: o.q, p: o.p});
+      });
+      c.on('data', d => hostGot(c, d));
+      c.on('close', () => dropClient(c));
+      c.on('error', () => {});
+    });
+    p.on('disconnected', () => { if (peer === p && !closed) try { p.reconnect(); } catch (e) {} });
+    p.on('close', () => { if (peer === p && !closed) retry(300); });
+  }
+  function hostGot(c, d) {
+    const cl = clients.get(c.peer);
+    if (!cl || cl.c !== c || !d || typeof d !== 'object') return;
+    cl.heard = Date.now();
+    if (d.t === 'p' && okP(d)) {
+      if (cl.pid && cl.pid !== d.id) return;
+      for (const o of clients.values()) if (o !== cl && o.pid === d.id) return;
+      if (typeof d.q === 'number' && d.q <= cl.q) return;
+      cl.pid = d.id; if (typeof d.q === 'number') cl.q = d.q;
+      others.set(d.id, {p: d.p, q: cl.q, stale: false, since: 0});
+      const m = {t: 'p', id: d.id, q: cl.q, p: d.p};
+      for (const o of clients.values()) if (o !== cl) send(o.c, m);
       notify();
-    });
-    c.on('data', d => {
-      const l = links.get(rid);
-      if (!l || l.c !== c || !d || typeof d !== 'object') return;
-      l.heard = Date.now();
-      if (d.t === 'p' && typeof d.id === 'string' && d.id.length <= 24 && d.p && typeof d.p === 'object' && !Array.isArray(d.p)) {
-        if (typeof d.q === 'number' && d.q <= l.q) return;
-        if (typeof d.q === 'number') l.q = d.q;
-        l.pid = d.id; l.p = d.p; notify();
-      } else if (d.t === 'bye') { links.delete(rid); try { c.close(); } catch (e) {} notify(); }
-    });
-    c.on('close', () => {
-      const l = links.get(rid);
-      if (l && l.c === c) { links.delete(rid); notify(); if (!closed && slot > slotOf(rid)) redial(rid); }
-    });
-    c.on('error', () => {});
+    } else if (d.t === 'bye') dropClient(c);
   }
-  function dial(rid) {
-    if (closed || !peer || peer.destroyed || peer.disconnected || dialing.has(rid) || links.has(rid)) return;
-    let c = null;
-    try { c = peer.connect(rid, {serialization: 'json', reliable: false}); } catch (e) {}
-    if (!c) return;
-    dialing.set(rid, c); since.set(rid, Date.now());
-    const done = () => { if (dialing.get(rid) === c) dialing.delete(rid); };
-    c.on('open', done); c.on('close', done);
-    attach(c, true);
-    setTimeout(() => { if (dialing.get(rid) === c) { dialing.delete(rid); try { c.close(); } catch (e) {} } }, 15000);
+  function dropClient(c) {
+    const cl = clients.get(c.peer);
+    if (!cl || cl.c !== c) return;
+    clients.delete(c.peer);
+    try { c.close(); } catch (e) {}
+    if (cl.pid && others.delete(cl.pid)) { for (const o of clients.values()) send(o.c, {t: 'x', id: cl.pid}); notify(); }
   }
-  function redial(rid) {
-    const n = (tries.get(rid) || 0) + 1;
-    if (n > 4) return;
-    tries.set(rid, n);
-    setTimeout(() => dial(rid), 800 * n);
-  }
-  function claim(s) {
-    return new Promise(res => {
-      let done = false;
-      const p = new Peer(base + s, opts);
-      const end = v => { if (!done) { done = true; res(v); } };
-      p.on('open', () => end({p}));
-      p.on('error', e => { if (!done) { try { p.destroy(); } catch (x) {} end({err: e && e.type || 'error'}); } });
-      setTimeout(() => { if (!done) { try { p.destroy(); } catch (x) {} end({err: 'timeout'}); } }, 12000);
-    });
-  }
-  async function start() {
-    for (let s = 0; s < SLOTS && !closed; s++) {
-      const r = await claim(s);
-      if (closed) { if (r.p) r.p.destroy(); return; }
-      if (r.p) { peer = r.p; slot = s; break; }
-      if (r.err !== 'unavailable-id') { fail('network'); return; }
-    }
+  function joinHost() {
     if (closed) return;
-    if (!peer) { fail('full'); return; }
-    peer.on('connection', c => attach(c, false));
-    peer.on('error', e => {
-      if (!e || e.type !== 'peer-unavailable') return;
-      const m = /(\S+)$/.exec(e.message || ''), c = m && dialing.get(m[1]);
-      if (c) { dialing.delete(m[1]); try { c.close(); } catch (x) {} }
+    role = 'client';
+    const p = new Peer(opts);
+    peer = p;
+    let opened = false;
+    p.on('open', () => {
+      if (peer !== p) return;
+      const c = p.connect(hostId, {reliable: true});
+      hostConn = c;
+      setTimeout(() => { if (hostConn === c && !c.open) retry(0); }, 10000);
+      c.on('open', () => {
+        if (hostConn !== c) return;
+        opened = true; failures = 0; hostHeard = Date.now(); markStale();
+        send(c, {t: 'p', id: PID, q: seq, p: mine});
+        setLive(true);
+      });
+      c.on('data', d => clientGot(c, d));
+      c.on('close', () => { if (hostConn === c && !closed) lostHost(); });
+      c.on('error', () => {});
     });
-    peer.on('disconnected', () => setLive(false));
-    peer.on('open', () => setLive(true));
-    peer.on('close', () => fail('network'));
-    setLive(true);
-    for (let s = 0; s < SLOTS; s++) if (s !== slot) dial(base + s);
-    timer = setInterval(() => {
-      const now = Date.now();
-      for (const [rid, l] of links) {
-        if (now - l.heard > 12000) { links.delete(rid); try { l.c.close(); } catch (x) {} notify(); continue; }
-        send(l.c, {t: 'k'});
-      }
-      if (peer.disconnected && !peer.destroyed) try { peer.reconnect(); } catch (x) {}
-      if (++ticks % 4 === 0) for (let s = 0; s < slot; s++) dial(base + s);
-    }, 2000);
+    p.on('error', e => {
+      if (peer !== p) return;
+      const t = e && e.type;
+      if (t === 'peer-unavailable') retry(0);
+      else if (!opened && NET.includes(t)) netFail();
+    });
+    p.on('disconnected', () => { if (peer === p && !closed) try { p.reconnect(); } catch (e) {} });
   }
-  function close() {
+  function clientGot(c, d) {
+    if (hostConn !== c || !d || typeof d !== 'object') return;
+    hostHeard = Date.now();
+    if (d.t === 'p' && okP(d)) {
+      if (d.h === 1) hostPid = d.id;
+      const o = others.get(d.id);
+      if (o && !o.stale && typeof d.q === 'number' && d.q <= o.q) return;
+      others.set(d.id, {p: d.p, q: typeof d.q === 'number' ? d.q : -1, stale: false, since: 0});
+      notify();
+    } else if (d.t === 'x' && typeof d.id === 'string') { if (others.delete(d.id)) notify(); }
+    else if (d.t === 'bye') lostHost();
+    else if (d.t === 'full') fail('full');
+  }
+  function lostHost() {   // the host left: drop them now, keep the rest on screen while someone takes over
+    hostConn = null;
+    if (hostPid && others.delete(hostPid)) notify();
+    hostPid = ''; markStale(); setLive(false); retry(1200);
+  }
+  const timer = setInterval(() => {
     if (closed) return;
-    closed = true; clearInterval(timer);
-    for (const l of links.values()) send(l.c, {t: 'bye'});
-    for (const c of dialing.values()) try { c.close(); } catch (x) {}
-    try { if (peer) peer.destroy(); } catch (x) {}
-    links.clear(); dialing.clear();
-  }
-  start();
-  return {
+    const now = Date.now();
+    let changed = false;
+    for (const [pid, o] of others) if (o.stale && now - o.since > 8000) { others.delete(pid); changed = true; }
+    if (changed) notify();
+    if (role === 'host') for (const cl of clients.values()) { if (now - cl.heard > 25000) dropClient(cl.c); else send(cl.c, {t: 'k'}); }
+    else if (role === 'client' && hostConn && hostConn.open) { send(hostConn, {t: 'k'}); if (now - hostHeard > 25000) { setLive(false); retry(0); } }
+  }, 2000);
+  const api = {
     presence(patch) {
       for (const [k, v] of Object.entries(patch)) { if (v === null) delete mine[k]; else mine[k] = v; }
       seq++;
-      const m = {t: 'p', id: PID, q: seq, p: mine};
-      for (const l of links.values()) send(l.c, m);
+      const m = {t: 'p', id: PID, q: seq, p: mine, h: role === 'host' ? 1 : 0};
+      if (role === 'host') for (const cl of clients.values()) send(cl.c, m);
+      else send(hostConn, m);
       notify();
       return Promise.resolve();
     },
     onPeers(f, e) { peerL.push(f); if (e) errL.push(e); notify(); return () => {}; },
     onConnection(f, e) { connL.push(f); if (e) errL.push(e); setTimeout(() => f(live), 0); return () => {}; },
-    waiting() { let n = 0; const now = Date.now(); for (const rid of dialing.keys()) if (now - (since.get(rid) || now) > 7000) n++; return n; },
-    _forget() { if (!TEST) return; for (const [rid, l] of links) { tries.set(rid, 99); try { l.c.close(); } catch (x) {} } },
-    close
+    get role() { return role; },
+    close() {
+      if (closed) return;
+      closed = true; clearInterval(timer); clearTimeout(retryT2);
+      if (role === 'host') for (const cl of clients.values()) send(cl.c, {t: 'bye'});
+      else send(hostConn, {t: 'bye'});
+      drop(); others.clear();
+    }
   };
+  start();
+  return api;
 }
 let libTried = false;
 function connect() {
@@ -410,7 +445,7 @@ function connect() {
     return;
   }
   net = 'connecting'; status();
-  const m = makeMesh(code);
+  const m = makeStar(code);
   mesh = room = m;
   m.onConnection(ok => {
     if (mesh !== m) return;
@@ -770,8 +805,7 @@ function toast(t) {
 }
 function status() {
   const el = $('status'), n = remotes.size + (me.st === 'menu' ? 0 : 1);
-  const wait = mesh && net === 'live' ? mesh.waiting() : 0;
-  const [cls, t] = net === 'live' ? ['live', `Room ${code} · ${remotes.size ? `${n} playing` : 'waiting for friends'}${wait ? ` · reaching ${wait} more…` : ''}`] : net === 'offline' ? ['off', typeof window.Peer === 'function' ? 'Offline · retrying…' : 'Offline'] : ['', net === 'reconnecting' ? 'Reconnecting…' : `Joining room ${code}…`];
+  const [cls, t] = net === 'live' ? ['live', `Room ${code} · ${remotes.size ? `${n} playing` : 'waiting for friends'}`] : net === 'offline' ? ['off', typeof window.Peer === 'function' ? 'Offline · retrying…' : 'Offline'] : ['', net === 'reconnecting' ? 'Reconnecting…' : `Joining room ${code}…`];
   el.className = 'pill ' + cls;
   if (el.textContent !== t) el.textContent = t;
   const names = [...remotes.values()].map(r => r.n);

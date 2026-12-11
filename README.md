@@ -23,7 +23,8 @@ Three hits snow someone in for a moment. The first to 10 hits wins the round, an
 
 ## How it works
 
-- It's one static page with no backend of its own. Players connect directly to each other over WebRTC using [PeerJS](https://peerjs.com). PeerJS's free cloud server only introduces players to each other, and its free relay servers step in when a direct connection isn't possible.
+- It's one static page with no backend of its own, connected the same way as the Curve Clash game: WebRTC through [PeerJS](https://peerjs.com) and its free public signaling server, with Google STUN servers and the free Open Relay TURN servers as a fallback for strict routers.
+- The first player in a room becomes its host automatically, and everyone else connects to them. If the host leaves, another player takes over within a few seconds.
 - Up to 10 players per room.
 - Each player shares only their own position, throws and the hits they took, and each player decides whether a snowball hit them.
 - Very strict networks, such as some workplaces or schools, can block player-to-player connections.
