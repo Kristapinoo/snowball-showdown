@@ -1,0 +1,39 @@
+# Snowball Showdown
+
+A small multiplayer snowball fight for friends, each playing from home. Top-down pixel-art backyard with snow forts, pine trees, snowmen, a slippery frozen pond and practice snowbots.
+
+**Play:** https://kristapinoo.github.io/snowball-showdown/
+
+## Playing with friends
+
+1. Open the game and click **Invite friends** to copy the link. It ends with your room code, like `#K7QXP`.
+2. Send the link to your friends. Everyone who opens the same link lands in the same yard. No sign-up needed.
+3. Pick a name and hat color, then click **Jump in**.
+
+To start a separate game, type a new room code on the start card.
+
+## Controls
+
+| | Keyboard and mouse | Phone or tablet |
+|---|---|---|
+| Move | WASD or arrow keys | Drag on the left half of the screen |
+| Throw | Aim with the mouse, then click or press Space | Drag on the right half to aim, let go to throw |
+| Reload | Stand still to pack snow, up to 5 | Same |
+
+Three hits snow someone in for a moment. The first to 10 hits wins the round, and a new round starts by itself.
+
+## How it works
+
+- It's one static page with no backend of its own. Players connect directly to each other over WebRTC using [PeerJS](https://peerjs.com). PeerJS's free cloud server only introduces players to each other, and its free relay servers step in when a direct connection isn't possible.
+- Up to 10 players per room.
+- Each player shares only their own position, throws and the hits they took, and each player decides whether a snowball hit them.
+- Very strict networks, such as some workplaces or schools, can block player-to-player connections.
+
+## Hosting on GitHub Pages
+
+Settings → Pages → Build and deployment → Source: **Deploy from a branch** → Branch: `main`, folder `/ (root)` → Save. The game appears at `https://<your-username>.github.io/<repository-name>/` after a minute or two.
+
+## Credits
+
+- Pixelify Sans font by the Pixelify Sans Project Authors, SIL Open Font License 1.1 (see `OFL.txt`). It is embedded in `index.html`.
+- PeerJS by Michelle Bu, Eric Zhang and contributors, MIT License (see `PEERJS-LICENSE.txt`).
