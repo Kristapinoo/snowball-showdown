@@ -141,7 +141,7 @@ button,input{font:inherit}
         <p class="tip">Tip: turn your phone sideways for a bigger yard.</p>
         <dl class="keys mouse"><dt>Move</dt><dd>WASD or arrow keys</dd><dt>Throw</dt><dd>Aim with the mouse, then click or press Space</dd><dt>Reload</dt><dd>Stand still to pack snow, up to 5</dd><dt>Win</dt><dd>3 hits snows someone in; first to 10 hits takes the round</dd></dl>
         <dl class="keys touch"><dt>Move</dt><dd>Drag on the left half</dd><dt>Throw</dt><dd>Drag on the right half to aim, let go to throw</dd><dt>Reload</dt><dd>Stand still to pack snow, up to 5</dd><dt>Win</dt><dd>3 hits snows someone in; first to 10 hits takes the round</dd></dl>
-        <p class="note">Playing together: send your friends the invite link. Everyone who opens the same link lands in the same yard, no sign-up needed. To start a separate game, type a new room code.</p>
+        <p class="note">Playing together: everyone who opens this game&rsquo;s link lands in the same yard (room YARD), no sign-up needed. For a private game, type your own room code and send your friends the new invite link.</p>
       </div>
     </div>
   </div>
@@ -198,9 +198,9 @@ try { prefs = JSON.parse(localStorage.getItem('snowball-showdown') || '{}') || {
 const save = () => { try { localStorage.setItem('snowball-showdown', JSON.stringify(prefs)); } catch (e) {} };
 
 const me = {n: '', c: 0, x: 240, y: 150, vx: 0, vy: 0, a: 0, hp: HP, st: 'menu', am: AMMO, s: 0, r: 0, kb: '', inv: 0, outT: 0, cd: 0, still: 0, pack: 0, hitT: 0, balls: [], h: new Map(), id: 1, fp: null};
-const remotes = new Map(), departed = new Map(), bots = [], balls = [], parts = [], marks = [], prints = [], pops = [];
+const remotes = new Map(), departed = new Map(), balls = [], parts = [], marks = [], prints = [], pops = [];
 const keys = {}, sticks = {move: null, aim: null}, mouse = {on: false, x: 0, y: 0};
-let room = null, net = 'connecting', myPeer = '', T = 0, shake = 0, roundEnd = null, practice = 0, hint = null;
+let room = null, net = 'connecting', myPeer = '', T = 0, shake = 0, roundEnd = null, hint = null;
 let urgent = false, lastSent = -1, lastJson = '', warned = false, boardT = -1, boardSig = '', bannerLeft = -1;
 const flakes = Array.from({length: 70}, () => ({x: Math.random() * W, y: Math.random() * H, v: 7 + Math.random() * 14, p: Math.random() * 6.3, s: Math.random() < .15 ? 2 : 1, al: .5 + Math.random() * .45}));
 
@@ -254,21 +254,24 @@ function fit() {
 
 /* ---------- live room: players connect straight to each other (WebRTC through PeerJS).
    Each player claims a numbered slot in the room on the PeerJS server, newcomers dial every slot,
-   everyone shares only their own state, and each player judges hits on themself. ---------- */
-const ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789', SLOTS = 10, PREFIX = 'snowball-showdown-v1-';
+   and every few seconds each player re-dials lower slots it isn't linked to, so a missed link heals.
+   Everyone shares only their own state, and each player judges hits on themself.
+   The plain link (no #code) always means the shared room YARD, so one link puts everyone together. ---------- */
+const DEFAULT_ROOM = 'YARD', SLOTS = 10, PREFIX = 'snowball-showdown-v1-';
 const cleanCode = s => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+const hashCode = () => { let c = ''; try { c = cleanCode(decodeURIComponent(location.hash.slice(1))); } catch (e) {} return c.length >= 4 ? c : DEFAULT_ROOM; };
 const PID = 'p' + Math.random().toString(36).slice(2, 12);
-let code = cleanCode(decodeURIComponent(location.hash.slice(1)));
-if (code.length < 4) code = Array.from({length: 5}, () => ALPHA[Math.random() * ALPHA.length | 0]).join('');
-const setHash = () => { try { history.replaceState(null, '', '#' + code); } catch (e) { location.hash = code; } };
+let code = hashCode();
+const roomLink = () => location.href.split('#')[0] + (code === DEFAULT_ROOM ? '' : '#' + code);
+const setHash = () => { if (location.href !== roomLink()) try { history.replaceState(null, '', roomLink()); } catch (e) {} };
 setHash();
 const SIG = (() => { const s = new URLSearchParams(location.search).get('signal'); if (!s) return null; const [host, port] = s.split(':'); return {host, port: +port || 9000, path: '/', secure: false, key: 'peerjs', config: {iceServers: []}}; })();
 let mesh = null, retryT = 0, retryMs = 4000;
 
 function makeMesh(roomCode) {
   const base = PREFIX + roomCode.toLowerCase() + '-', opts = {debug: 0, ...(SIG || {})};
-  const links = new Map(), dialing = new Map(), tries = new Map(), peerL = [], connL = [], errL = [], mine = {};
-  let peer = null, slot = -1, closed = false, live = false, seq = 0, timer = 0, queued = false;
+  const links = new Map(), dialing = new Map(), since = new Map(), tries = new Map(), peerL = [], connL = [], errL = [], mine = {};
+  let peer = null, slot = -1, closed = false, live = false, seq = 0, timer = 0, queued = false, ticks = 0;
   const slotOf = id => +id.slice(base.length);
   const send = (c, m) => { try { if (c.open) c.send(m); } catch (e) {} };
   const notify = () => {
@@ -317,7 +320,7 @@ function makeMesh(roomCode) {
     let c = null;
     try { c = peer.connect(rid, {serialization: 'json', reliable: false}); } catch (e) {}
     if (!c) return;
-    dialing.set(rid, c);
+    dialing.set(rid, c); since.set(rid, Date.now());
     const done = () => { if (dialing.get(rid) === c) dialing.delete(rid); };
     c.on('open', done); c.on('close', done);
     attach(c, true);
@@ -366,6 +369,7 @@ function makeMesh(roomCode) {
         send(l.c, {t: 'k'});
       }
       if (peer.disconnected && !peer.destroyed) try { peer.reconnect(); } catch (x) {}
+      if (++ticks % 4 === 0) for (let s = 0; s < slot; s++) dial(base + s);
     }, 2000);
   }
   function close() {
@@ -388,12 +392,23 @@ function makeMesh(roomCode) {
     },
     onPeers(f, e) { peerL.push(f); if (e) errL.push(e); notify(); return () => {}; },
     onConnection(f, e) { connL.push(f); if (e) errL.push(e); setTimeout(() => f(live), 0); return () => {}; },
+    waiting() { let n = 0; const now = Date.now(); for (const rid of dialing.keys()) if (now - (since.get(rid) || now) > 7000) n++; return n; },
+    _forget() { if (!TEST) return; for (const [rid, l] of links) { tries.set(rid, 99); try { l.c.close(); } catch (x) {} } },
     close
   };
 }
+let libTried = false;
 function connect() {
   clearTimeout(retryT);
-  if (typeof window.Peer !== 'function') { goOffline('lib'); return; }
+  if (typeof window.Peer !== 'function') {
+    if (libTried) { goOffline('lib'); return; }
+    libTried = true; net = 'connecting'; status();
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js';
+    s.onload = connect; s.onerror = () => goOffline('lib');
+    document.head.append(s);
+    return;
+  }
   net = 'connecting'; status();
   const m = makeMesh(code);
   mesh = room = m;
@@ -423,7 +438,7 @@ function switchRoom(c) {
   connect();
 }
 async function copyInvite() {
-  const url = location.href.split('#')[0] + '#' + code;
+  const url = roomLink();
   let ok = false;
   try { await navigator.clipboard.writeText(url); ok = true; } catch (e) {
     try { const t = document.createElement('textarea'); t.value = url; t.style.cssText = 'position:fixed;opacity:0'; document.body.append(t); t.select(); ok = document.execCommand('copy'); t.remove(); } catch (e2) {}
@@ -525,7 +540,7 @@ function newRound(n) {
   urgent = true;
 }
 
-/* ---------- players, balls, bots ---------- */
+/* ---------- players and balls ---------- */
 function farSpawn(from) {
   let best = SPAWNS[Math.random() * SPAWNS.length | 0], bd = -1;
   if (!from.length) return best;
@@ -538,7 +553,7 @@ function farSpawn(from) {
   return best;
 }
 function spawnMe() {
-  const s = farSpawn([...remotes.values()].filter(r => r.st !== 'out').concat(bots));
+  const s = farSpawn([...remotes.values()].filter(r => r.st !== 'out'));
   Object.assign(me, {x: s[0], y: s[1], vx: 0, vy: 0, hp: HP, am: AMMO, st: 'play', inv: INV_T, kb: '', still: 0, pack: 0, cd: 0, outT: 0});
   me.a = Math.atan2(H / 2 - me.y, W / 2 - me.x);
   urgent = true;
@@ -557,18 +572,12 @@ function throwBall(a) {
 }
 function hitMe(b) {
   me.hp--; me.hitT = .2; shake = .3; me.vx += b.vx * .3; me.vy += b.vy * .3; sfx('hit');
-  if (b.kind === 'peer') me.h.set(b.owner, (me.h.get(b.owner) || 0) + 1);
+  me.h.set(b.owner, (me.h.get(b.owner) || 0) + 1);
   if (me.hp <= 0) {
-    const who = b.kind === 'peer' ? remotes.get(b.owner)?.n || 'Someone' : bots.find(t => t.id === b.owner)?.n || 'A snowbot';
-    Object.assign(me, {st: 'out', outT: OUT_T, kb: b.kind === 'peer' ? b.owner : '', am: 0, pack: 0});
-    toast(`${who} snowed you in!`); sfx('ko');
+    Object.assign(me, {st: 'out', outT: OUT_T, kb: b.owner, am: 0, pack: 0});
+    toast(`${remotes.get(b.owner)?.n || 'Someone'} snowed you in!`); sfx('ko');
   }
   urgent = true;
-}
-function hitBot(t, b) {
-  t.hp--; t.hitT = .2;
-  if (b.kind === 'me') { practice++; pop('+1', t.x, t.y - 13); sfx('score'); }
-  if (t.hp <= 0) { t.st = 'out'; t.outT = OUT_T; if (b.kind === 'me') toast(`You snowed in ${t.n}!`); }
 }
 function updateMe(dt) {
   me.cd = Math.max(0, me.cd - dt); me.inv = Math.max(0, me.inv - dt); me.hitT = Math.max(0, me.hitT - dt);
@@ -609,69 +618,10 @@ function updateBalls(dt) {
         if (b.kind === 'me') sfx('splat');
         break;
       }
-      if (dead) break;
-      for (const t of bots) {
-        if (t.st !== 'play' || (b.kind === 'bot' && b.owner === t.id) || (b.x - t.x) ** 2 + (b.y - t.y) ** 2 >= RR) continue;
-        splat(b.x, b.y, true); dead = true;
-        if (t.inv <= 0) hitBot(t, b);
-        break;
-      }
       if (!dead && b.d >= RANGE) { land(b.x, b.y); dead = true; }
     }
     if (dead) balls.splice(i, 1);
   }
-}
-let botsAt = 3;
-function newBot(i) {
-  const s = me.st === 'play' ? farSpawn([me, ...bots]) : SPAWNS[i ? 1 : 0];
-  return {id: 'bot' + i, n: i ? 'Frostbot' : 'Snowbot', c: botColor(i), x: s[0], y: s[1], a: 0, hp: HP, st: 'play', tx: s[0], ty: s[1], cd: 2 + i, outT: 0, inv: 0, hitT: 0, stuck: 0, fp: null};
-}
-const botColor = i => [3, 6, 4, 7].filter(c => c !== me.c)[i];
-function clearLine(x1, y1, x2, y2) {
-  const n = Math.ceil(Math.hypot(x2 - x1, y2 - y1) / 6);
-  for (let i = 1; i < n; i++) if (solid(x1 + (x2 - x1) * i / n, y1 + (y2 - y1) * i / n, 1)) return false;
-  return true;
-}
-function updateBot(t, dt) {
-  t.hitT = Math.max(0, t.hitT - dt); t.inv = Math.max(0, t.inv - dt);
-  if (t.st === 'out') {
-    t.outT -= dt;
-    if (t.outT <= 0) { const s = farSpawn(me.st === 'play' ? [me] : []); Object.assign(t, {x: s[0], y: s[1], tx: s[0], ty: s[1], hp: HP, st: 'play', inv: INV_T}); }
-    return;
-  }
-  let dx = t.tx - t.x, dy = t.ty - t.y, d = Math.hypot(dx, dy);
-  if (d < 5 || t.stuck > .6) {
-    for (let k = 0; k < 24; k++) {
-      const near = me.st === 'play' && Math.random() < .5;
-      const x = near ? clamp(me.x + (Math.random() - .5) * 180, 15, W - 15) : 15 + Math.random() * (W - 30);
-      const y = near ? clamp(me.y + (Math.random() - .5) * 180, 15, H - 15) : 15 + Math.random() * (H - 30);
-      if (!solid(x, y, R + 3)) { t.tx = x; t.ty = y; break; }
-    }
-    t.stuck = 0; dx = t.tx - t.x; dy = t.ty - t.y; d = Math.hypot(dx, dy) || 1;
-  }
-  const v = onIce(t.x, t.y) ? 38 : 46, ox = t.x, oy = t.y;
-  t.x += dx / d * v * dt; t.y += dy / d * v * dt; push(t);
-  t.stuck = Math.hypot(t.x - ox, t.y - oy) < v * dt * .4 ? t.stuck + dt : 0;
-  step(t, t.x, t.y);
-  const tgt = me.st === 'play' ? me : bots.find(o => o !== t && o.st === 'play');
-  t.cd -= dt;
-  if (!tgt) { t.a = Math.atan2(dy, dx); return; }
-  t.a = Math.atan2(tgt.y - t.y, tgt.x - t.x);
-  if (t.cd <= 0 && !roundEnd && Math.hypot(tgt.x - t.x, tgt.y - t.y) < 200 && clearLine(t.x, t.y, tgt.x, tgt.y)) {
-    const a = t.a + (Math.random() - .5) * .45;
-    spawnBall('bot', t.id, t.x + Math.cos(a) * (R + 2), t.y + Math.sin(a) * (R + 2), a);
-    t.cd = 1.3 + Math.random() * 1.5;
-  }
-}
-function botTick(dt) {
-  const want = !remotes.size && T > botsAt;
-  if (want && !bots.length) { bots.push(newBot(0)); bots.push(newBot(1)); if (T > 6) toast('The snowbots are back for practice'); }
-  else if (!want && bots.length) {
-    bots.length = 0;
-    for (let i = balls.length - 1; i >= 0; i--) if (balls[i].kind === 'bot') balls.splice(i, 1);
-    toast('Friends are here, so the snowbots went home');
-  }
-  for (const t of bots) updateBot(t, dt);
 }
 function step(o, x, y) {
   if (!o.fp) { o.fp = {x, y, s: 1}; return; }
@@ -763,6 +713,12 @@ function hud(S) {
   }
   ctx.globalAlpha = 1;
   const msg = me.st === 'out' ? `Snowed in! Back in ${Math.max(1, Math.ceil(me.outT))}` : hint && T - hint.t < 2.2 ? hint.text : '';
+  if (!msg && !remotes.size) {
+    const t = net === 'live' ? 'Waiting for friends to join…' : net === 'offline' ? 'Offline: friends can’t join right now' : 'Connecting…';
+    const f2 = Math.round(clamp(5.5 * S, 14 * dpr, 20 * dpr));
+    ctx.font = `700 ${f2}px "Pixelify Sans", ui-rounded, system-ui, sans-serif`; ctx.textAlign = 'center'; ctx.lineWidth = f2 * .3; ctx.strokeStyle = '#fff';
+    ctx.globalAlpha = .85 + .15 * Math.sin(T * 3); ctx.strokeText(t, cv.width / 2, 30 * S); ctx.fillStyle = '#1b2440'; ctx.fillText(t, cv.width / 2, 30 * S); ctx.globalAlpha = 1;
+  }
   if (!msg) return;
   const fs = Math.round(clamp(8 * S, 17 * dpr, 30 * dpr));
   ctx.font = `700 ${fs}px "Pixelify Sans", ui-rounded, system-ui, sans-serif`; ctx.textAlign = 'center'; ctx.lineWidth = fs * .3; ctx.strokeStyle = '#fff';
@@ -782,7 +738,6 @@ function draw() {
   const ents = [];
   if (me.st !== 'menu') ents.push({x: me.x, y: me.y, a: me.a, c: me.c, st: me.st, hit: me.hitT > 0, blink: me.inv > 0 && (T * 10 | 0) % 2 === 0, ammo: me.am > 0, pack: me.pack > 0 ? me.pack / PACK_T : 0, hp: me.hp, n: me.n, me: true});
   for (const r of remotes.values()) ents.push({x: r.dx, y: r.dy, a: r.da, c: r.c, st: r.st, hit: r.hitT > 0, blink: false, ammo: r.am > 0, pack: 0, hp: r.hp, n: r.n});
-  for (const t of bots) ents.push({x: t.x, y: t.y, a: t.a, c: t.c, st: t.st, hit: t.hitT > 0, blink: t.inv > 0 && (T * 10 | 0) % 2 === 0, ammo: true, pack: 0, hp: t.hp, n: t.n});
   ents.sort((p, q) => p.y - q.y);
   for (const e of ents) drawKid(e);
   if (sticks.aim && me.st === 'play') { g.fillStyle = 'rgba(27,36,64,.45)'; for (let i = 1; i <= 6; i++) g.fillRect(Math.round(me.x + Math.cos(me.a) * (10 + i * 9)), Math.round(me.y + Math.sin(me.a) * (10 + i * 9)), 2, 2); }
@@ -815,11 +770,12 @@ function toast(t) {
 }
 function status() {
   const el = $('status'), n = remotes.size + (me.st === 'menu' ? 0 : 1);
-  const [cls, t] = net === 'live' ? ['live', remotes.size ? `Live · ${n} playing` : 'Live · waiting for friends'] : net === 'offline' ? ['off', 'Offline · practice only'] : ['', net === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'];
+  const wait = mesh && net === 'live' ? mesh.waiting() : 0;
+  const [cls, t] = net === 'live' ? ['live', `Room ${code} · ${remotes.size ? `${n} playing` : 'waiting for friends'}${wait ? ` · reaching ${wait} more…` : ''}`] : net === 'offline' ? ['off', typeof window.Peer === 'function' ? 'Offline · retrying…' : 'Offline'] : ['', net === 'reconnecting' ? 'Reconnecting…' : `Joining room ${code}…`];
   el.className = 'pill ' + cls;
   if (el.textContent !== t) el.textContent = t;
   const names = [...remotes.values()].map(r => r.n);
-  const here = names.length ? `In room ${code} now: ${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}` : net === 'offline' ? 'Can’t reach the game server right now, so it’s practice against snowbots. Retrying…' : `Nobody else is in room ${code} yet. Send the invite link and warm up against the snowbots.`;
+  const here = names.length ? `In room ${code} now: ${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}` : net === 'offline' ? 'Can’t reach the game server right now. Retrying…' : `Nobody else is in room ${code} yet. Send your friends the invite link.`;
   const he = $('here');
   if (he.textContent !== here) he.textContent = here;
   if (me.st === 'menu' && !chose) {
@@ -829,15 +785,11 @@ function status() {
 }
 function board() {
   const el = $('board');
-  if (me.st === 'menu' && !remotes.size) { el.hidden = true; return; }
-  let head, rows;
-  if (!remotes.size) { head = 'Practice vs snowbots'; rows = [[me.c, 'Your hits', practice, 1]]; }
-  else {
-    head = `First to ${WIN} hits`;
-    rows = [...remotes.values()].map(r => [r.c, r.n, r.r === me.r ? r.s : 0, 0]);
-    if (me.st !== 'menu') rows.push([me.c, `${me.n} (you)`, me.s, 1]);
-    rows.sort((a, b) => b[2] - a[2]); rows = rows.slice(0, 8);
-  }
+  if (!remotes.size) { el.hidden = true; return; }
+  const head = `First to ${WIN} hits`;
+  let rows = [...remotes.values()].map(r => [r.c, r.n, r.r === me.r ? r.s : 0, 0]);
+  if (me.st !== 'menu') rows.push([me.c, `${me.n} (you)`, me.s, 1]);
+  rows.sort((a, b) => b[2] - a[2]); rows = rows.slice(0, 10);
   el.hidden = false;
   const sig = head + JSON.stringify(rows);
   if (sig !== boardSig) {
@@ -853,7 +805,6 @@ function board() {
   const under = (x, y) => cr.left + x / W * cr.width > br.left - 24 && cr.top + y / H * cr.height < br.bottom + 24;
   let dim = me.st !== 'menu' && under(me.x, me.y);
   for (const r of remotes.values()) dim = dim || under(r.dx, r.dy);
-  for (const t of bots) dim = dim || under(t.x, t.y);
   el.classList.toggle('dim', dim);
 }
 
@@ -914,11 +865,9 @@ function join() {
   const typed = clean(nameIn.value);
   me.n = typed || nameIn.placeholder; me.c = pick;
   prefs.n = typed; prefs.c = pick; save();
-  const c = cleanCode($('code').value);
-  if (c.length >= 4 && c !== code) switchRoom(c);
-  else $('code').value = code;
-  bots.forEach((t, i) => { t.c = botColor(i); });
-  $('join').hidden = true; $('edit').hidden = false;
+  const typedCode = cleanCode($('code').value), c = typedCode.length >= 4 ? typedCode : DEFAULT_ROOM;
+  if (c !== code) switchRoom(c);
+  else $('code').value = code;  $('join').hidden = true; $('edit').hidden = false;
   spawnMe(); lastJson = ''; urgent = true; status();
   try { cv.focus({preventScroll: true}); } catch (e) {}
 }
@@ -1001,7 +950,6 @@ function tick(dt) {
     r.hitT = Math.max(0, r.hitT - dt);
     if (r.st === 'play') step(r, r.dx, r.dy);
   }
-  botTick(dt);
   updateBalls(dt);
   if (me.balls.length && T - me.balls[0].t > 1) me.balls = me.balls.filter(q => T - q.t <= 1);
   for (let i = parts.length - 1; i >= 0; i--) {
@@ -1020,7 +968,7 @@ function tick(dt) {
   }
   roundTick();
   sendPresence();
-  if (T - boardT > .15) { boardT = T; board(); }
+  if (T - boardT > .15) { boardT = T; board(); status(); }
 }
 let lastT = performance.now(), errs = 0;
 function loop(t) {
@@ -1042,9 +990,9 @@ codeIn.addEventListener('input', () => { const v = cleanCode(codeIn.value); if (
 $('copy').addEventListener('click', copyInvite);
 $('invite').addEventListener('click', copyInvite);
 $('invite').title = `Copy the invite link for room ${code}`;
-addEventListener('hashchange', () => { const c = cleanCode(decodeURIComponent(location.hash.slice(1))); if (c.length >= 4 && c !== code) switchRoom(c); });
+addEventListener('hashchange', () => { const c = hashCode(); if (c !== code) switchRoom(c); });
 addEventListener('pagehide', () => { if (mesh) mesh.close(); });
-if (TEST) window.__snow = {me, remotes, bots, balls, throwBall, spawnMe, get T() { return T; }, get net() { return net; }, get myPeer() { return myPeer; }, get code() { return code; }};
+if (TEST) window.__snow = {me, remotes, balls, throwBall, spawnMe, get T() { return T; }, get net() { return net; }, get myPeer() { return myPeer; }, get code() { return code; }, get mesh() { return mesh; }};
 requestAnimationFrame(loop);
 }
 </script>
